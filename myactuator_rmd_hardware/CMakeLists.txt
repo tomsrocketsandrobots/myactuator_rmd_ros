@@ -29,13 +29,22 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME}
   atomic
 )
-ament_target_dependencies(${PROJECT_NAME}
-  hardware_interface
-  myactuator_rmd
-  pluginlib
-  rclcpp
-  rclcpp_lifecycle
-)
+# ament_target_dependencies(${PROJECT_NAME}
+#   hardware_interface
+#   myactuator_rmd
+#   pluginlib
+#   rclcpp
+#   rclcpp_lifecycle
+# )
+
+target_link_libraries(myactuator_rmd_hardware
+      hardware_interface::hardware_interface
+      hardware_interface::mock_components
+      myactuator_rmd::myactuator_rmd
+      pluginlib::pluginlib
+      rclcpp::rclcpp
+      rclcpp_lifecycle::rclcpp_lifecycle
+    )
 
 pluginlib_export_plugin_description_file(hardware_interface
   myactuator_rmd_hardware.xml
