@@ -23,6 +23,7 @@
 #include <hardware_interface/hardware_info.hpp>
 #include <hardware_interface/types/hardware_interface_return_values.hpp>
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
+#include <pluginlib/class_loader.hpp>
 #include <myactuator_rmd/driver/can_driver.hpp>
 #include <myactuator_rmd/actuator_interface.hpp>
 #include <rclcpp/duration.hpp>
@@ -30,6 +31,9 @@
 #include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <transmission_interface/handle.hpp>
+#include <transmission_interface/transmission.hpp>
+#include <transmission_interface/transmission_loader.hpp>
 
 #include "myactuator_rmd_hardware/low_pass_filter.hpp"
 #include "myactuator_rmd_hardware/visibility_control.hpp"
@@ -147,7 +151,7 @@ namespace myactuator_rmd_hardware {
        *    Value indicating success, error or failure of the callback
       */
       MYACTUATOR_RMD_HARDWARE_PUBLIC
-      CallbackReturn on_init(hardware_interface::HardwareInfo const& info) override;
+      CallbackReturn on_init(hardware_interface::HardwareComponentInterfaceParams const& params) override;
 
       /**\fn export_state_interfaces
        * \brief
@@ -264,6 +268,15 @@ namespace myactuator_rmd_hardware {
        *    Stop the asynchronous command thread used to communicate with the hardware
       */
       void stopAsyncThread();
+
+      // Transmission helpers
+      bool load_transmissions_from_urdf();
+      bool build_transmission_handles(
+        hardware_interface::TransmissionInfo const& info,
+        bool for_state,
+        std::vector<transmission_interface::JointHandle>& joint_handles,
+        std::vector<transmission_interface::ActuatorHandle>& actuator_handles);
+      double* get_value_ptr(bool joint, bool state, std::string const& interface_name);
       
       std::string ifname_;
       std::uint32_t actuator_id_;
@@ -278,6 +291,12 @@ namespace myactuator_rmd_hardware {
       double position_command_;
       double velocity_command_;
       double effort_command_;
+      double actuator_position_state_;
+      double actuator_velocity_state_;
+      double actuator_effort_state_;
+      double actuator_position_command_;
+      double actuator_velocity_command_;
+      double actuator_effort_command_;
       std::unique_ptr<LowPassFilter> velocity_low_pass_filter_;
       std::unique_ptr<LowPassFilter> effort_low_pass_filter_;
 
@@ -300,6 +319,17 @@ namespace myactuator_rmd_hardware {
       std::atomic<bool> position_interface_running_;
       std::atomic<bool> velocity_interface_running_;
       std::atomic<bool> effort_interface_running_;
+
+      // Transmission loader + storage
+      std::unique_ptr<pluginlib::ClassLoader<transmission_interface::TransmissionLoader>>
+        transmission_loader_;
+      bool transmissions_loaded_ {false};
+      std::vector<std::shared_ptr<transmission_interface::Transmission>> state_transmissions_;
+      std::vector<std::shared_ptr<transmission_interface::Transmission>> command_transmissions_;
+      std::vector<std::vector<transmission_interface::ActuatorHandle>> state_actuator_handles_;
+      std::vector<std::vector<transmission_interface::JointHandle>> state_joint_handles_;
+      std::vector<std::vector<transmission_interface::ActuatorHandle>> command_actuator_handles_;
+      std::vector<std::vector<transmission_interface::JointHandle>> command_joint_handles_;
   };
 
 }  // namespace myactuator_rmd_hardware

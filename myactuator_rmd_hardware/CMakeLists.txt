@@ -9,6 +9,7 @@ find_package(ament_cmake REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(myactuator_rmd REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(transmission_interface REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 
@@ -42,6 +43,7 @@ target_link_libraries(myactuator_rmd_hardware
       hardware_interface::mock_components
       myactuator_rmd::myactuator_rmd
       pluginlib::pluginlib
+      transmission_interface::transmission_interface
       rclcpp::rclcpp
       rclcpp_lifecycle::rclcpp_lifecycle
     )

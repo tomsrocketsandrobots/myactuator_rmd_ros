@@ -21,11 +21,15 @@
 #include <hardware_interface/types/hardware_interface_return_values.hpp>
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
 #include <myactuator_rmd/actuator_interface.hpp>
+#include <pluginlib/class_loader.hpp>
 #include <rclcpp/duration.hpp>
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <transmission_interface/handle.hpp>
+#include <transmission_interface/transmission.hpp>
+#include <transmission_interface/transmission_loader.hpp>
 
 
 #include "myactuator_rmd_hardware/conversions.hpp"
@@ -156,8 +160,9 @@ namespace myactuator_rmd_hardware {
     return CallbackReturn::SUCCESS;
   }
 
-  CallbackReturn MyActuatorRmdHardwareInterface::on_init(hardware_interface::HardwareInfo const& info) {
-    if (hardware_interface::ActuatorInterface::on_init(info) != CallbackReturn::SUCCESS) {
+  CallbackReturn MyActuatorRmdHardwareInterface::on_init(
+    hardware_interface::HardwareComponentInterfaceParams const& params) {
+    if (hardware_interface::ActuatorInterface::on_init(params) != CallbackReturn::SUCCESS) {
       return CallbackReturn::ERROR;
     }
 
@@ -167,6 +172,12 @@ namespace myactuator_rmd_hardware {
     position_command_ = 0.0;
     velocity_command_ = 0.0;
     effort_command_ = 0.0;
+    actuator_position_state_ = 0.0;
+    actuator_velocity_state_ = 0.0;
+    actuator_effort_state_ = 0.0;
+    actuator_position_command_ = 0.0;
+    actuator_velocity_command_ = 0.0;
+    actuator_effort_command_ = 0.0;
 
     position_interface_running_.store(false);
     velocity_interface_running_.store(false);
@@ -219,6 +230,20 @@ namespace myactuator_rmd_hardware {
         joint.name.c_str(), joint.state_interfaces[2].name.c_str(), hardware_interface::HW_IF_EFFORT
       );
       return CallbackReturn::ERROR;
+    }
+
+    try {
+      transmission_loader_ = std::make_unique<pluginlib::ClassLoader<transmission_interface::TransmissionLoader>>(
+        "transmission_interface", "transmission_interface::TransmissionLoader");
+      transmissions_loaded_ = load_transmissions_from_urdf();
+      if (transmissions_loaded_) {
+        RCLCPP_INFO(getLogger(), "Loaded %zu transmission(s) from URDF.", state_transmissions_.size());
+      } else {
+        RCLCPP_INFO(getLogger(), "No transmissions configured; using identity mapping between joint and actuator.");
+      }
+    } catch (std::exception const& e) {
+      RCLCPP_ERROR(getLogger(), "Failed to create transmission loader: %s", e.what());
+      transmissions_loaded_ = false;
     }
 
     return CallbackReturn::SUCCESS;
@@ -329,21 +354,59 @@ namespace myactuator_rmd_hardware {
 
   hardware_interface::return_type MyActuatorRmdHardwareInterface::read(rclcpp::Time const& /*time*/,
     rclcpp::Duration const& /*period*/) {
-    position_state_ = async_position_state_.load();
-    velocity_state_ = async_velocity_state_.load();
-    effort_state_ = async_effort_state_.load();
+    actuator_position_state_ = async_position_state_.load();
+    actuator_velocity_state_ = async_velocity_state_.load();
+    actuator_effort_state_ = async_effort_state_.load();
+
+    if (transmissions_loaded_) {
+      try {
+        for (auto& tx: state_transmissions_) {
+          if (tx) {
+            tx->actuator_to_joint();
+          }
+        }
+      } catch (std::exception const& e) {
+        RCLCPP_ERROR(getLogger(), "Transmission state propagation failed: %s", e.what());
+        return hardware_interface::return_type::ERROR;
+      }
+    } else {
+      position_state_ = actuator_position_state_;
+      velocity_state_ = actuator_velocity_state_;
+      effort_state_ = actuator_effort_state_;
+    }
     return hardware_interface::return_type::OK;
   }
 
   hardware_interface::return_type MyActuatorRmdHardwareInterface::write(rclcpp::Time const& /*time*/,
     rclcpp::Duration const& /*period*/) {
     // TODO: Make sure that all commands are finite
+    actuator_position_command_ = 0.0;
+    actuator_velocity_command_ = 0.0;
+    actuator_effort_command_ = 0.0;
+
+    if (transmissions_loaded_) {
+      try {
+        for (auto& tx: command_transmissions_) {
+          if (tx) {
+            tx->joint_to_actuator();
+          }
+        }
+      } catch (std::exception const& e) {
+        RCLCPP_ERROR(getLogger(), "Transmission command propagation failed: %s", e.what());
+        return hardware_interface::return_type::ERROR;
+      }
+    } else {
+      actuator_position_command_ = position_command_;
+      actuator_velocity_command_ = velocity_command_;
+      actuator_effort_command_ = effort_command_;
+    }
+
     if (position_interface_running_) {
-      async_position_command_.store(position_command_);
+      async_position_command_.store(actuator_position_command_);
     } else if (velocity_interface_running_) {
-      async_velocity_command_.store(velocity_command_);
+      async_velocity_command_.store(actuator_velocity_command_);
     } else if (effort_interface_running_) {
-      async_effort_command_.store(effort_command_);
+      async_effort_command_.store(actuator_effort_command_);
     }
     return hardware_interface::return_type::OK;
   }
@@ -434,6 +497,149 @@ namespace myactuator_rmd_hardware {
       RCLCPP_WARN(getLogger(), "Could not stop command thread: Not running!");
     }
     return;
+  }
+
+  double* MyActuatorRmdHardwareInterface::get_value_ptr(bool joint, bool state, std::string const& interface_name) {
+    if (joint && state) {
+      if (interface_name == hardware_interface::HW_IF_POSITION) {
+        return &position_state_;
+      }
+      if (interface_name == hardware_interface::HW_IF_VELOCITY) {
+        return &velocity_state_;
+      }
+      if (interface_name == hardware_interface::HW_IF_EFFORT) {
+        return &effort_state_;
+      }
+    } else if (joint && !state) {
+      if (interface_name == hardware_interface::HW_IF_POSITION) {
+        return &position_command_;
+      }
+      if (interface_name == hardware_interface::HW_IF_VELOCITY) {
+        return &velocity_command_;
+      }
+      if (interface_name == hardware_interface::HW_IF_EFFORT) {
+        return &effort_command_;
+      }
+    } else if (!joint && state) {
+      if (interface_name == hardware_interface::HW_IF_POSITION) {
+        return &actuator_position_state_;
+      }
+      if (interface_name == hardware_interface::HW_IF_VELOCITY) {
+        return &actuator_velocity_state_;
+      }
+      if (interface_name == hardware_interface::HW_IF_EFFORT) {
+        return &actuator_effort_state_;
+      }
+    } else {
+      if (interface_name == hardware_interface::HW_IF_POSITION) {
+        return &actuator_position_command_;
+      }
+      if (interface_name == hardware_interface::HW_IF_VELOCITY) {
+        return &actuator_velocity_command_;
+      }
+      if (interface_name == hardware_interface::HW_IF_EFFORT) {
+        return &actuator_effort_command_;
+      }
+    }
+
+    RCLCPP_WARN(getLogger(), "Unsupported interface '%s' in transmission mapping", interface_name.c_str());
+    return nullptr;
+  }
+
+  bool MyActuatorRmdHardwareInterface::build_transmission_handles(
+    hardware_interface::TransmissionInfo const& info,
+    bool for_state,
+    std::vector<transmission_interface::JointHandle>& joint_handles,
+    std::vector<transmission_interface::ActuatorHandle>& actuator_handles) {
+    joint_handles.clear();
+    actuator_handles.clear();
+
+    for (auto const& joint: info.joints) {
+      auto const& iface_list = for_state ? joint.state_interfaces : joint.command_interfaces;
+      std::string const iface = iface_list.empty() ? hardware_interface::HW_IF_POSITION : iface_list.front();
+      double* ptr = get_value_ptr(true, for_state, iface);
+      if (!ptr) {
+        RCLCPP_ERROR(getLogger(), "Failed to build joint handle for '%s/%s'", joint.name.c_str(), iface.c_str());
+        return false;
+      }
+      joint_handles.emplace_back(joint.name, iface, ptr);
+    }
+
+    for (auto const& actuator: info.actuators) {
+      auto const& iface_list = for_state ? actuator.state_interfaces : actuator.command_interfaces;
+      std::string const iface = iface_list.empty() ? hardware_interface::HW_IF_POSITION : iface_list.front();
+      double* ptr = get_value_ptr(false, for_state, iface);
+      if (!ptr) {
+        RCLCPP_ERROR(getLogger(), "Failed to build actuator handle for '%s/%s'", actuator.name.c_str(), iface.c_str());
+        return false;
+      }
+      actuator_handles.emplace_back(actuator.name, iface, ptr);
+    }
+
+    return true;
+  }
+
+  bool MyActuatorRmdHardwareInterface::load_transmissions_from_urdf() {
+    state_transmissions_.clear();
+    command_transmissions_.clear();
+    state_actuator_handles_.clear();
+    state_joint_handles_.clear();
+    command_actuator_handles_.clear();
+    command_joint_handles_.clear();
+
+    if (!transmission_loader_) {
+      return false;
+    }
+
+    if (info_.transmissions.empty()) {
+      return false;
+    }
+
+    for (auto const& tx_info: info_.transmissions) {
+      std::shared_ptr<transmission_interface::TransmissionLoader> loader_inst;
+      try {
+        loader_inst = transmission_loader_->createSharedInstance(tx_info.type);
+      } catch (std::exception const& e) {
+        RCLCPP_ERROR(getLogger(), "Failed to instantiate transmission loader '%s': %s", tx_info.type.c_str(), e.what());
+        return false;
+      }
+
+      auto tx_state = loader_inst->load(tx_info);
+      auto tx_command = loader_inst->load(tx_info);
+      if (!tx_state || !tx_command) {
+        RCLCPP_ERROR(getLogger(), "Transmission loader returned null for '%s'", tx_info.name.c_str());
+        return false;
+      }
+
+      std::vector<transmission_interface::JointHandle> joint_state_handles;
+      std::vector<transmission_interface::ActuatorHandle> actuator_state_handles;
+      if (!build_transmission_handles(tx_info, true, joint_state_handles, actuator_state_handles)) {
+        return false;
+      }
+
+      std::vector<transmission_interface::JointHandle> joint_command_handles;
+      std::vector<transmission_interface::ActuatorHandle> actuator_command_handles;
+      if (!build_transmission_handles(tx_info, false, joint_command_handles, actuator_command_handles)) {
+        return false;
+      }
+
+      try {
+        tx_state->configure(joint_state_handles, actuator_state_handles);
+        tx_command->configure(joint_command_handles, actuator_command_handles);
+      } catch (std::exception const& e) {
+        RCLCPP_ERROR(getLogger(), "Failed to configure transmission '%s': %s", tx_info.name.c_str(), e.what());
+        return false;
+      }
+
+      state_transmissions_.push_back(tx_state);
+      command_transmissions_.push_back(tx_command);
+      state_joint_handles_.push_back(joint_state_handles);
+      state_actuator_handles_.push_back(actuator_state_handles);
+      command_joint_handles_.push_back(joint_command_handles);
+      command_actuator_handles_.push_back(actuator_command_handles);
+    }
+
+    return true;
   }
 
 }  // namespace myactuator_rmd_hardware
